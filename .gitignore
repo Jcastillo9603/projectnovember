@@ -3,6 +3,8 @@
 .RData
 .Ruserdata
 
+.DS_Store
+
 /.quarto/
 README.html
 proposal.html
@@ -12,4 +14,3 @@ about.pdf
 about.docx
 index_files/
 index.html
-.DS_Store
