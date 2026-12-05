@@ -1,0 +1,203 @@
+---
+title: "An exploration of Water Insecurity in the United States"
+subtitle: ""
+authors: "Jonathan Le Roux, Jesus Castillo-Gomez, Deepak"
+format: html
+editor: visual
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+## Introduction
+
+Access to clean water and adequate sanitation is a fundamental necessity, yet there are still households across the United States that lack complete indoor plumbing. Although the proportion of households experiencing inadequate plumbing is relatively small at a national level, these statistics may conceal significant geographic and socioeconomic disparities. The motivation behind this project is to gain a better understanding of where water insecurity is concentrated across the United States, how its geographic distribution has changed over time, and what socioeconomic factors may be associated with its prevalence.
+
+For this project, we utilize the Water Insecurity dataset published by TidyTuesday on January 28, 2025, which contains county-level data obtained from the U.S. Census Bureau’s American Community Survey for 2022 and 2023. The dataset includes information on total population, the number of households lacking complete indoor plumbing, and the percentage of households affected within each county. By incorporating additional census data, we aim to investigate three primary research questions: where households lacking complete indoor plumbing are geographically concentrated and whether this distribution changed between 2022 and 2023, how water insecurity varies with population density, and how it is associated with household income and poverty. To explore these questions, we utilize a combination of static, animated, and interactive geospatial visualizations, allowing us to identify geographic patterns, temporal changes, and socioeconomic relationships that may not be apparent through traditional summary statistics alone.
+
+## Question 1: Where are households lacking complete indoor plumbing concentrated, and did this change between 2022 and 2023?
+
+### Introduction
+The first research question aims to investigate the geographic distribution of water insecurity across the United States and how this distribution changed between 2022 and 2023. Specifically, we are interested in identifying counties with a disproportionately high percentage of households lacking complete indoor plumbing, as well as regions where plumbing accessibility has improved or deteriorated. To explore these geographic and temporal patterns, we utilize an animated choropleth map alongside static visualizations that provide a more detailed comparison of county-level changes between the two years.
+
+### Approach
+
+To investigate the geographic distribution of water insecurity, we first combine the datasets for 2022 and 2023 into a single dataframe. Using the tigris package, we obtain county-level geographic boundaries from the U.S. Census Bureau and exclude regions outside the contiguous United States. The geographic data is then transformed into an equal-area projection (EPSG:5070) and merged with the water insecurity dataset using county-level FIPS codes. We utilize a choropleth map to visualize the percentage of households lacking complete indoor plumbing within each county. A consistent color scale is maintained across both years to ensure that differences in color accurately reflect changes in water insecurity rather than changes in the scale itself. Counties for which data is unavailable are represented in grey.
+
+To visualize changes in the geographic distribution of water insecurity over time, we utilize the magick package to generate an animated choropleth map that smoothly transitions between 2022 and 2023. Each year's visualization is displayed for two seconds before transitioning to the next, providing the reader with sufficient time to identify geographic patterns and observe changes between the two years. This approach was selected because it allows the reader to compare the geographic distribution of water insecurity without having to shift their attention between two separate maps. However, the intermediate animation frames are generated through visual interpolation and do not represent additional observed data.
+
+### Analysis
+
+```{r}
+#| label: Question 1 Pipeline
+
+library(tidyverse)
+library(sf)
+library(tigris)
+library(scales)
+library(magick)
+
+options(tigris_use_cache = TRUE)
+
+water <- read_csv(
+  c("data/water_insecurity_2022.csv",
+    "data/water_insecurity_2023.csv"),
+  col_types = cols(geoid = col_character())
+)
+
+# County boundaries and spatial join
+all_counties <- counties(year = 2023, cb = TRUE, class = "sf") %>%
+  select(geoid = GEOID, STATEFP, ALAND, geometry) %>%
+  st_transform(5070)
+
+us_counties <- all_counties %>%
+  filter(!STATEFP %in% c("02", "15", "60", "66", "69", "72", "78"))
+
+water_sf <- all_counties %>%
+  inner_join(water %>% select(-geometry), by = "geoid") %>%
+  mutate(density_km2 = total_pop / (ALAND / 1e6))
+
+water_map <- water_sf %>%
+  filter(!STATEFP %in% c("02", "15", "60", "66", "69", "72", "78"))
+
+stopifnot(!anyDuplicated(water[c("geoid", "year")]))
+unmatched <- anti_join(water, st_drop_geometry(all_counties), by = "geoid")
+
+fill_limits <- c(0, max(water_map$percent_lacking_plumbing, na.rm = TRUE))
+fill_breaks <- seq(0, fill_limits[2], length.out = 5)
+
+```
+
+```{r Plot1}
+
+make_map <- function(selected_year) {
+  ggplot() +
+    geom_sf(data = us_counties, fill = "grey85", color = "white", linewidth = 0.08) +
+    geom_sf(data = water_map %>% filter(year == selected_year),
+            aes(fill = percent_lacking_plumbing), color = "black", linewidth = 0.08) +
+    scale_fill_viridis_c(option = "magma", direction = -1,
+                         limits = fill_limits, breaks = fill_breaks, transform = "sqrt",
+                         labels = label_number(suffix = "%"),
+                         name = "Lacking complete plumbing", na.value = "grey85") +
+    coord_sf(crs = st_crs(5070), datum = NA) +
+    theme_void() +
+    theme(legend.position = "bottom",
+          legend.key.width = grid::unit(2, "cm"),
+          plot.margin = margin(12, 12, 12, 12))
+}
+
+render_map <- function(year) {
+  path <- tempfile(fileext = ".png")
+  on.exit(unlink(path))
+  p <- make_map(year) +
+    labs(title = paste("Inadequate Indoor Plumbing in", year),
+         subtitle = "County-level distribution across the contiguous United States",
+         caption = "Source: TidyTuesday, Water Insecurity (2025-01-28). Grey: unavailable data.") +
+    theme(plot.title = element_text(face = "bold", size = 16))
+  ggsave(path, p, width = 11, height = 6.2, dpi = 120, bg = "white")
+  image_read(path)
+}
+
+map_2022 <- render_map(2022)
+map_2023 <- render_map(2023)
+
+# Crossfade in both directions, with a hold at each observed year.
+fps <- 20
+hold <- 2 * fps
+fade <- image_morph(c(map_2022, map_2023), frames = 18)
+frames <- c(map_2022[rep(1, hold)],
+            fade[2:(length(fade)-1)],
+            map_2023[rep(1, hold)],
+            fade[(length(fade)-1):2])
+
+animation <- image_animate(frames, fps = fps, loop = 0, dispose = "none")
+
+image_write(animation, path = "figures/water_insecurity.gif")
+
+knitr::include_graphics("figures/water_insecurity.gif")
+```
+
+
+```{r Plot2}
+change <- water %>%
+  select(geoid, year, rate = percent_lacking_plumbing) %>%
+  pivot_wider(names_from = year, values_from = rate, names_prefix = "rate_") %>%
+  mutate(change_pp = rate_2023 - rate_2022)
+
+water_change <- us_counties %>% left_join(change, by = "geoid")
+lim <- max(abs(water_change$change_pp), na.rm = TRUE)
+
+p_change <- ggplot(water_change) +
+  geom_sf(aes(fill = change_pp), color = "white", linewidth = 0.05) +
+  scale_fill_gradient2(
+    low = "#2166ac", mid = "white", high = "#b2182b", midpoint = 0,
+    limits = c(-lim, lim), na.value = "grey85", name = "Change in\npercentage points"
+  ) +
+  labs(subtitle = "Grey = unavailable comparison data",
+       caption = "Source: U.S. Census Bureau ACS via TidyTuesday (2025-01-28).") +
+  theme_void(base_size = 12) +
+  theme(legend.position = "right")
+
+p_change
+```
+
+```{r top-counties, fig.width=10, fig.height=6}
+d23 <- water %>% filter(year == 2023)
+top_rate <- d23 |>
+  slice_max(percent_lacking_plumbing, n = 15, with_ties = FALSE) |>
+  mutate(name = fct_reorder(name, percent_lacking_plumbing),
+         label = paste0(scales::comma(plumbing), " households"))
+
+top_count <- d23 |>
+  slice_max(plumbing, n = 15, with_ties = FALSE) |>
+  mutate(name = fct_reorder(name, plumbing),
+         label = paste0(round(percent_lacking_plumbing, 2), "%"))
+
+p1 <- ggplot(top_rate, aes(percent_lacking_plumbing, name)) +
+  geom_col(fill = "#b73779") +
+  geom_text(aes(label = label), hjust = -0.05, size = 3) +
+  scale_x_continuous(labels = \(x) paste0(x, "%"), expand = expansion(mult = c(0, 0.35))) +
+  labs(title = "Highest rate", x = "Households lacking plumbing", y = NULL) +
+  theme_minimal(base_size = 11)
+
+p2 <- ggplot(top_count, aes(plumbing, name)) +
+  geom_col(fill = "#3b0f70") +
+  geom_text(aes(label = label), hjust = -0.05, size = 3) +
+  scale_x_continuous(labels = scales::comma, expand = expansion(mult = c(0, 0.25))) +
+  labs(title = "Most households affected", x = "Households lacking plumbing", y = NULL) +
+  theme_minimal(base_size = 11)
+
+p1
+p2
+
+```
+
+```{r}
+names_tbl <- d23 |> select(geoid, name)
+
+big <- change |>
+  left_join(names_tbl, by = "geoid") |>
+  drop_na(change_pp) |>
+  slice_max(abs(change_pp), n = 15, with_ties = FALSE) |>
+  mutate(name = fct_reorder(name, change_pp))
+
+ggplot(big, aes(y = name)) +
+  geom_segment(aes(x = rate_2022, xend = rate_2023, yend = name), color = "grey60", linewidth = 1) +
+  geom_point(aes(x = rate_2022), color = "#2166ac", size = 3) +
+  geom_point(aes(x = rate_2023), color = "#b2182b", size = 3) +
+  scale_x_continuous(labels = \(x) paste0(x, "%")) +
+  labs(x = "Households lacking plumbing", y = NULL,
+       caption = "Small counties can change a lot from year to year because of sampling error.") +
+  theme_minimal(base_size = 11)
+```
+
+### Discussion
+
+The animated choropleth map shows that water insecurity is not evenly distributed across the United States. The highest concentration of households lacking complete indoor plumbing is found in the southwestern United States, particularly in Arizona and New Mexico (likely due to environmental conditions), where some counties report rates approaching 4%. Smaller concentrations can also be observed along the West Coast and in parts of the eastern United States, although these counties generally report lower rates. While the animation is useful for identifying broader geographic patterns, smaller changes between 2022 and 2023 are difficult to distinguish through changes in color alone. The percentage-point change map addresses this limitation by directly visualizing the magnitude and direction of these changes. Most counties with available comparison data experienced relatively small changes, with no clear geographic pattern of improvement or deterioration. This is particularly interesting in the southwestern region, where some counties experienced a decrease in water insecurity while neighboring counties experienced an increase.
+
+The two bar charts illustrate the importance of distinguishing between the percentage of households lacking complete indoor plumbing and the total number of households affected. Four of the five counties or county equivalents with the highest reported rates are located in Arizona and New Mexico, with Apache County reporting the highest rate at 3.91%, followed by McKinley County at 2.30%. However, when considering the total number of households affected, we observe a different distribution. Los Angeles County and Maricopa County have the largest numbers of affected households despite reporting relatively low rates of 0.05% and 0.11%, respectively. Apache County is particularly interesting as it ranks highly in both visualizations. These results demonstrate that considering percentages alone may lead to an underestimation of the extent of water insecurity in more populous counties.
+
+The dumbbell plot allows us to further investigate the counties that experienced the largest changes between 2022 and 2023. Salem County, New Jersey, and Orange County, Texas, experienced the largest reported increases of approximately 0.65 percentage points, while McKinley County experienced a decrease despite continuing to report a relatively high rate of water insecurity. However, there are several limitations to consider when interpreting these results. A large proportion of counties lack available comparison data, particularly across the central United States. Additionally, the estimates obtained from the American Community Survey are subject to sampling error. Without considering the associated margins of error, it is difficult to determine whether these changes reflect actual changes in plumbing accessibility or sampling variability. Nevertheless, the geographic disparities observed throughout this analysis, along with the differences between relative and absolute measures of water insecurity, motivate our second research question, in which we investigate the relationship between population density and water insecurity.
+
+
