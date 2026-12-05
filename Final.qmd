@@ -1,0 +1,847 @@
+---
+title: "Water Insecurity in the United States"
+subtitle: "Where households lack complete indoor plumbing, and how it relates to population density, income and poverty"
+author: "Team Water: Jesus Castillo, Deepak Ramesh, Jonathan Le Roux"
+date: today
+format:
+  html:
+    theme: cosmo
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    code-fold: true
+    code-tools: true
+    embed-resources: true
+    fig-width: 10
+    fig-height: 5.5
+    fig-dpi: 150
+execute:
+  echo: true
+  warning: false
+  message: false
+editor: visual
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+# ---- Switches -------------------------------------------------------------
+run_3d      <- TRUE    # TRUE = build the interactive 3D map (needs internet)
+have_census <- nzchar(Sys.getenv("CENSUS_API_KEY"))   # TRUE if a Census API key is installed
+
+library(tidyverse)
+library(sf)
+
+dir.create("data/raw", recursive = TRUE, showWarnings = FALSE)
+dir.create("data/derived", recursive = TRUE, showWarnings = FALSE)
+dir.create("figures", showWarnings = FALSE)
+
+# Values used in the text; filled in below
+rho <- c(income = NA_real_, poverty = NA_real_, density = NA_real_)
+fmt <- function(x, digits = 2) ifelse(is.na(x), "not available", formatC(x, format = "f", digits = digits))
+```
+
+## Summary {.unnumbered}
+
+A small share of U.S. households lack complete indoor plumbing, but national and state averages hide where they are. Using county-level data from the U.S. Census Bureau's American Community Survey (ACS) for 2022 and 2023, we map the share of households lacking plumbing, show how it changed between the two years, and build one interactive 3D map with switchable layers for the plumbing rate, its change, population, median household income and poverty, by county and by state. We then look at which counties stand out and how the rate is associated with income and poverty.
+
+::: {.callout-note}
+## Research questions
+1. Where are households lacking complete indoor plumbing concentrated, and did this change between 2022 and 2023? (@sec-where)
+2. Do high plumbing rates occur in dense or sparse counties? (@sec-density)
+3. How is the plumbing rate associated with income and poverty? (@sec-relationships)
+:::
+
+## Data {#sec-data}
+
+The data is the TidyTuesday dataset from 2025-01-28, which accompanies a U.S. Geological Survey (USGS) blog post on mapping water insecurity with the `tidycensus` package. Each row is one county in one year.
+
+```{r}
+#| label: download
+
+base  <- "https://raw.githubusercontent.com/rfordatascience/tidytuesday/main/data/2025/2025-01-28/"
+files <- c("water_insecurity_2022.csv", "water_insecurity_2023.csv")
+
+for (f in files) {
+  dest <- file.path("data/raw", f)
+  if (!file.exists(dest)) download.file(paste0(base, f), dest, mode = "wb")
+}
+
+read_one <- function(path) {
+  read_csv(path, col_types = cols(
+    geoid = col_character(), name = col_character(), year = col_integer(),
+    geometry = col_character(), total_pop = col_double(),
+    plumbing = col_double(), percent_lacking_plumbing = col_double()
+  ))
+}
+
+raw <- bind_rows(map(file.path("data/raw", files), read_one))
+```
+
+| Variable | Description |
+|:--|:--|
+| `geoid` | Census county ID (FIPS code) |
+| `name` | County and state name |
+| `year` | ACS year (2022 or 2023) |
+| `geometry` | County boundary, saved as text |
+| `total_pop` | Total population |
+| `plumbing` | Households lacking complete plumbing |
+| `percent_lacking_plumbing` | Percent of households lacking complete plumbing |
+
+: Variables in the dataset {#tbl-variables}
+
+The data has `r format(nrow(raw), big.mark = ",")` rows covering `r n_distinct(raw$geoid)` counties. It appears to include only larger counties, so small rural counties, which may be where the highest rates are, are missing. The maps therefore show a blank for any county not in the data.
+
+### Rebuilding the county polygons
+
+The boundary of each county is saved as text, not as a map shape. Each one looks like `list(list(c(x1, x2, ..., y1, y2, ...)))`: the outer list is a set of polygons (a county can have islands), the inner list is a set of rings (the outer boundary and any holes), and each ring is one vector with all the x values first and then all the y values. We cut each ring in half, pair the x and y values, and build `sf` polygons in EPSG:5070. This projection is equal-area, so we can use it to calculate county area and population density.
+
+```{r}
+#| label: polygons
+
+parse_geometry <- function(txt) {
+  # Only evaluate text that looks like list(...) / c(...) with numbers.
+  if (!grepl("^[listc0-9eE+.,()[:space:]-]+$", txt)) stop("Unexpected characters in geometry text")
+  polygons <- eval(parse(text = txt), envir = baseenv())
+  st_multipolygon(
+    lapply(polygons, function(rings) lapply(rings, function(v) matrix(v, ncol = 2)))
+  )
+}
+
+geoms <- st_sfc(map(raw$geometry, parse_geometry), crs = 5070) |> st_make_valid()
+
+water <- st_sf(select(raw, -geometry), geometry = geoms) |>
+  mutate(
+    state       = str_trim(str_extract(name, "[^,]+$")),
+    area_km2    = as.numeric(st_area(geometry)) / 1e6,
+    density_km2 = total_pop / area_km2
+  )
+
+# Change between years (counties present in both years)
+change <- water |>
+  st_drop_geometry() |>
+  select(geoid, year, rate = percent_lacking_plumbing) |>
+  pivot_wider(names_from = year, values_from = rate, names_prefix = "rate_") |>
+  mutate(change_pp = rate_2023 - rate_2022)
+
+saveRDS(water,  "data/derived/water_sf.rds")
+saveRDS(change, "data/derived/change.rds")
+
+# Lower 48 states + DC for the maps
+water_map <- filter(water, !state %in% c("Alaska", "Hawaii", "Puerto Rico"))
+
+# A few values used in the text
+top23 <- water |> st_drop_geometry() |> filter(year == 2023) |>
+  slice_max(percent_lacking_plumbing, n = 5, with_ties = FALSE)
+n_zero_23 <- sum(water$percent_lacking_plumbing[water$year == 2023] == 0, na.rm = TRUE)
+n_23 <- sum(water$year == 2023)
+```
+
+`r sum(is.na(water$percent_lacking_plumbing))` rows have a missing percent (shown in grey on the maps), and `r sum(is.na(change$change_pp))` counties appear in only one year (left out of the change map). Alaska, Hawaii and Puerto Rico are left out of the maps so the lower 48 states are readable.
+
+```{r}
+#| label: tbl-summary
+#| tbl-cap: "Summary of the percent of households lacking plumbing, by year"
+
+water |>
+  st_drop_geometry() |>
+  group_by(year) |>
+  summarise(
+    counties           = n(),
+    median_rate        = median(percent_lacking_plumbing, na.rm = TRUE),
+    max_rate           = max(percent_lacking_plumbing, na.rm = TRUE),
+    counties_with_zero = sum(percent_lacking_plumbing == 0, na.rm = TRUE),
+    median_density     = median(density_km2)
+  ) |>
+  knitr::kable(digits = 2)
+```
+
+### Adding income and poverty
+
+We pull median household income and poverty rate from the ACS 1-year estimates (the same survey as the plumbing data) with `tidycensus` and join them by county ID. This needs a free Census API key, installed once with `census_api_key("YOUR_KEY", install = TRUE)`.
+
+```{r}
+#| label: census
+#| eval: !expr have_census
+
+library(tidycensus)
+
+get_year <- function(y) {
+  get_acs(
+    geography = "county",
+    variables = c(income = "B19013_001",      # median household income ($)
+                  pov_total = "B17001_001",   # people with poverty status known
+                  pov_below = "B17001_002"),  # people below the poverty level
+    year = y, survey = "acs1", output = "wide"
+  ) |>
+    transmute(geoid = GEOID, year = as.integer(y),
+              median_income = incomeE,
+              poverty_rate  = 100 * pov_belowE / pov_totalE)
+}
+
+census <- bind_rows(map(c(2022, 2023), get_year))
+water_census <- left_join(water, census, by = c("geoid", "year"))
+saveRDS(water_census, "data/derived/water_census.rds")
+
+# State-level median household income (used for the state maps)
+state_income <- get_acs(
+  geography = "state", variables = c(income = "B19013_001"),
+  year = 2023, survey = "acs1"
+) |>
+  transmute(state = NAME, median_income = estimate)
+```
+
+```{r}
+#| label: no-census
+#| eval: !expr "!have_census"
+#| echo: false
+
+cat("No Census API key was found, so the income, poverty and top-10 sections are skipped.")
+```
+
+## Where are households lacking plumbing? {#sec-where}
+
+In `r n_zero_23` of the `r n_23` counties in 2023, no sampled household lacked complete plumbing. The five counties with the highest rates in 2023 were `r paste0(top23$name, " (", fmt(top23$percent_lacking_plumbing), "%)", collapse = "; ")`. Because most counties are close to zero, the color scale uses a square root, so that moderate rates are not all shown in the same color as zero. Both years use the same scale so they can be compared directly (@fig-rate).
+
+```{r}
+#| label: fig-rate
+#| fig-cap: "Percent of households lacking complete indoor plumbing, by county, 2022 and 2023 (lower 48 states and DC)."
+
+p_rate <- ggplot(water_map) +
+  geom_sf(aes(fill = percent_lacking_plumbing), color = "white", linewidth = 0.05) +
+  facet_wrap(~year) +
+  scale_fill_viridis_c(
+    option = "magma", direction = -1, transform = "sqrt",
+    breaks = c(0, 0.5, 1, 2, 3), labels = \(x) paste0(x, "%"),
+    na.value = "grey70", name = "Households lacking\nplumbing"
+  ) +
+  labs(
+    subtitle = "Lightest = zero; grey = missing; blank = county not in the dataset",
+    caption  = "Source: U.S. Census Bureau ACS via TidyTuesday (2025-01-28). Color scale is square-root."
+  ) +
+  theme_void(base_size = 12) +
+  theme(legend.position = "bottom", legend.key.width = unit(1.5, "cm"))
+
+ggsave("figures/map-rate-2022-2023.png", p_rate, width = 11, height = 5.5, dpi = 300, bg = "white")
+p_rate
+```
+
+### Which counties stand out?
+
+A high rate and a large number of affected households are not the same thing: a small county can have a high rate with few households, and a large county can have a low rate but many households. @fig-top shows both views for 2023.
+
+```{r}
+#| label: fig-top
+#| fig-cap: "Counties with the highest rate (left) and the largest number of households lacking plumbing (right), 2023. Labels show the other measure."
+#| fig-width: 12
+#| fig-height: 6
+
+d23 <- water |> st_drop_geometry() |> filter(year == 2023)
+
+top_rate <- d23 |>
+  slice_max(percent_lacking_plumbing, n = 15, with_ties = FALSE) |>
+  mutate(name = fct_reorder(name, percent_lacking_plumbing),
+         label = paste0(scales::comma(plumbing), " households"))
+
+top_count <- d23 |>
+  slice_max(plumbing, n = 15, with_ties = FALSE) |>
+  mutate(name = fct_reorder(name, plumbing),
+         label = paste0(round(percent_lacking_plumbing, 2), "%"))
+
+p1 <- ggplot(top_rate, aes(percent_lacking_plumbing, name)) +
+  geom_col(fill = "#b73779") +
+  geom_text(aes(label = label), hjust = -0.05, size = 3) +
+  scale_x_continuous(labels = \(x) paste0(x, "%"), expand = expansion(mult = c(0, 0.35))) +
+  labs(title = "Highest rate", x = "Households lacking plumbing", y = NULL) +
+  theme_minimal(base_size = 11)
+
+p2 <- ggplot(top_count, aes(plumbing, name)) +
+  geom_col(fill = "#3b0f70") +
+  geom_text(aes(label = label), hjust = -0.05, size = 3) +
+  scale_x_continuous(labels = scales::comma, expand = expansion(mult = c(0, 0.25))) +
+  labs(title = "Most households affected", x = "Households lacking plumbing", y = NULL) +
+  theme_minimal(base_size = 11)
+
+# Put the two plots side by side without extra packages
+gridExtra_ok <- requireNamespace("gridExtra", quietly = TRUE)
+if (gridExtra_ok) {
+  gridExtra::grid.arrange(p1, p2, ncol = 2)
+} else {
+  print(p1); print(p2)
+}
+```
+
+### Change between 2022 and 2023
+
+@fig-change shows the difference in percentage points for counties that are in both years. Because we only have two years, a change here could reflect sampling noise as well as a real shift, so we read it as a description and not as a trend.
+
+```{r}
+#| label: fig-change
+#| fig-cap: "Change in the percent of households lacking plumbing, 2022 to 2023 (percentage points). Red = more households lacking plumbing in 2023."
+
+water_change <- water_map |>
+  filter(year == 2023) |>
+  select(geoid, name, geometry) |>
+  left_join(change, by = "geoid")
+lim <- max(abs(water_change$change_pp), na.rm = TRUE)
+
+p_change <- ggplot(water_change) +
+  geom_sf(aes(fill = change_pp), color = "white", linewidth = 0.05) +
+  scale_fill_gradient2(
+    low = "#2166ac", mid = "white", high = "#b2182b", midpoint = 0,
+    limits = c(-lim, lim), na.value = "grey85", name = "Change in\npercentage points"
+  ) +
+  labs(subtitle = "Light grey = county not in both years",
+       caption = "Source: U.S. Census Bureau ACS via TidyTuesday (2025-01-28).") +
+  theme_void(base_size = 12) +
+  theme(legend.position = "right")
+
+ggsave("figures/map-change.png", p_change, width = 8, height = 5.5, dpi = 300, bg = "white")
+p_change
+```
+
+The counties with the biggest changes are shown in @fig-dumbbell. Each line connects the 2022 value (blue) to the 2023 value (red).
+
+```{r}
+#| label: fig-dumbbell
+#| fig-cap: "The 15 counties with the largest change in the percent of households lacking plumbing, 2022 (blue) to 2023 (red)."
+#| fig-height: 5.5
+
+names_tbl <- d23 |> select(geoid, name)
+
+big <- change |>
+  left_join(names_tbl, by = "geoid") |>
+  drop_na(change_pp) |>
+  slice_max(abs(change_pp), n = 15, with_ties = FALSE) |>
+  mutate(name = fct_reorder(name, change_pp))
+
+ggplot(big, aes(y = name)) +
+  geom_segment(aes(x = rate_2022, xend = rate_2023, yend = name), color = "grey60", linewidth = 1) +
+  geom_point(aes(x = rate_2022), color = "#2166ac", size = 3) +
+  geom_point(aes(x = rate_2023), color = "#b2182b", size = 3) +
+  scale_x_continuous(labels = \(x) paste0(x, "%")) +
+  labs(x = "Households lacking plumbing", y = NULL,
+       caption = "Small counties can change a lot from year to year because of sampling error.") +
+  theme_minimal(base_size = 11)
+```
+
+## Plumbing rate and population density {#sec-density}
+
+A flat map shows the rate but not how many people live there. The interactive 3D map below puts every layer in one place: use the **Layer** menu to switch between the plumbing rate, the change between years, population, median household income and poverty, and use the check boxes to overlay tribal lands and state borders. For the rate layers the color is the plumbing rate and the height is the square root of the population density. Density is very uneven (a few counties are far denser than the rest), so the square root keeps those few counties from hiding everything else.
+
+::: {.callout-tip}
+## How to read the 3D map
+- **Rate layers (2023 and 2022):** color = percent of households lacking plumbing (light yellow = near zero, dark purple = 3.5% or more, grey = missing); height = population density. Dark, flat counties are sparse places with a high rate. Tall, pale counties are dense places with a low rate.
+- **Change layer:** color = change in the rate from 2022 to 2023 (red = more households lacking plumbing in 2023, blue = fewer); height = population density.
+- **Population layer:** color and height both show the population of the county.
+- **Income and poverty layers** (need the Census key): color = median household income, or poverty rate; height = plumbing rate, so tall columns on a light (low-income) background are places where a high rate and a low income go together. The **State median income** layer shows each state as one column (color and height = income).
+- **Hover** over a county to see its rate in 2022 and 2023, its population and density, and (when available) its income and poverty rate. Overlap with another layer is a visual pattern, not proof of a cause.
+- **Controls:** drag to pan, right-click and drag (or hold Ctrl) to tilt and rotate, scroll to zoom. The **Height** slider stretches or flattens the columns.
+:::
+
+```{r}
+#| label: interactive-3d
+#| eval: !expr run_3d
+#| results: asis
+
+library(sf)
+library(tigris)
+options(tigris_use_cache = TRUE)
+
+# Color scale that clips values outside lo-hi; trans (e.g. sqrt) bends the scale
+clamp_pal <- function(colors, lo, hi, trans = identity) {
+  f <- scales::col_numeric(colors, domain = trans(c(lo, hi)), na.color = "#bdbdbd")
+  function(x) f(pmin(pmax(trans(x), trans(lo)), trans(hi)))
+}
+
+rate_colors <- c("#fcfdbf", "#fec287", "#fb8861", "#e75263", "#b73779", "#51127c")
+chg_colors  <- c("#2166ac", "#f7f7f7", "#b2182b")
+pop_colors  <- c("#f7fbff", "#6baed6", "#08306b")
+inc_colors  <- c("#f7fcf5", "#74c476", "#00441b")
+pov_colors  <- c("#fff5eb", "#fd8d3c", "#7f2704")
+sinc_colors <- c("#f7fcf0", "#7bccc4", "#084081")
+
+pal_rate <- clamp_pal(rate_colors, 0, 3.5, sqrt)
+pal_pop  <- clamp_pal(pop_colors, 65000, 5e6, sqrt)
+pal_inc  <- clamp_pal(inc_colors, 40000, 150000)
+pal_pov  <- clamp_pal(pov_colors, 0, 30)
+pal_sinc <- clamp_pal(sinc_colors, 50000, 100000)
+
+# ---- Counties (2023) with every layer as columns ----------------------------
+cty <- water_map |>
+  filter(year == 2023) |>
+  left_join(change, by = "geoid")
+
+if (have_census) {
+  cty <- cty |>
+    left_join(
+      water_census |> st_drop_geometry() |> filter(year == 2023) |>
+        select(geoid, median_income, poverty_rate),
+      by = "geoid"
+    )
+} else {
+  cty$median_income <- NA_real_
+  cty$poverty_rate  <- NA_real_
+}
+
+lim <- ceiling(100 * quantile(abs(cty$change_pp), 0.98, na.rm = TRUE)) / 100
+pal_chg <- clamp_pal(chg_colors, -lim, lim)
+
+cty <- cty |>
+  st_transform(5070) |>
+  st_simplify(preserveTopology = TRUE, dTolerance = 1500) |>   # lighter file
+  st_transform(4326) |>                                        # web maps use lon/lat
+  mutate(
+    h_dens = round(sqrt(density_km2) * 4000),
+    h_rate = round(replace_na(percent_lacking_plumbing, 0) * 60000),
+    c_rate   = pal_rate(percent_lacking_plumbing),
+    c_rate22 = pal_rate(rate_2022),
+    c_chg    = pal_chg(change_pp),
+    c_pop    = pal_pop(total_pop),
+    h_pop    = round(sqrt(total_pop) * 40),
+    c_inc    = pal_inc(median_income),
+    c_pov    = pal_pov(poverty_rate),
+    tip = paste0(
+      "<b>", name, "</b>",
+      "<br>Lacking plumbing 2023: ", round(percent_lacking_plumbing, 2), "% (",
+      scales::comma(plumbing), " households)",
+      "<br>Lacking plumbing 2022: ", round(rate_2022, 2), "%",
+      "<br>Change: ", ifelse(is.na(change_pp), "n/a", sprintf("%+.2f points", change_pp)),
+      "<br>Population: ", scales::comma(total_pop),
+      "<br>Density: ", round(density_km2, 1), " people/km&sup2;",
+      ifelse(is.na(median_income), "",
+             paste0("<br>Median income: $", scales::comma(median_income))),
+      ifelse(is.na(poverty_rate), "",
+             paste0("<br>Poverty rate: ", round(poverty_rate, 1), "%"))
+    )
+  ) |>
+  select(h_dens, h_rate, h_pop, c_rate, c_rate22, c_chg, c_pop, c_inc, c_pov, tip)
+
+# ---- Overlays and the state layer -------------------------------------------
+not48 <- c("AK", "HI", "PR", "VI", "GU", "MP", "AS")
+states_all <- states(cb = TRUE, year = 2022) |>
+  filter(!STUSPS %in% not48) |>
+  st_transform(5070) |>
+  st_simplify(preserveTopology = TRUE, dTolerance = 3000) |>
+  st_transform(4326)
+
+borders <- states_all |> select(NAME)
+
+box48 <- st_as_sfc(st_bbox(c(xmin = -125, ymin = 24, xmax = -66, ymax = 50), crs = st_crs(4326)))
+tribal <- native_areas(cb = TRUE, year = 2022) |>
+  st_transform(4326) |>
+  st_filter(box48) |>
+  st_transform(5070) |>
+  st_simplify(preserveTopology = TRUE, dTolerance = 1500) |>
+  st_transform(4326) |>
+  st_make_valid() |>
+  select(NAME)
+
+if (have_census) {
+  sts <- states_all |>
+    inner_join(state_income, by = c("NAME" = "state")) |>
+    mutate(
+      h_sinc = round(median_income * 2),
+      c_sinc = pal_sinc(median_income),
+      tip = paste0("<b>", NAME, "</b><br>Median household income: $",
+                   scales::comma(median_income))
+    ) |>
+    select(h_sinc, c_sinc, tip)
+  states_json <- geojsonsf::sf_geojson(sts, digits = 4)
+} else {
+  states_json <- "null"
+}
+
+# ---- Layer definitions (menu entries and legends) ---------------------------
+layers <- list(
+  list(id = "rate", label = "Plumbing rate 2023 (height = density)", level = "county",
+       color = "c_rate", height = "h_dens", legend = "Households lacking plumbing, 2023",
+       colors = rate_colors, lo = "0%", hi = "3.5%+", note = "Grey = missing"),
+  list(id = "rate22", label = "Plumbing rate 2022 (height = density)", level = "county",
+       color = "c_rate22", height = "h_dens", legend = "Households lacking plumbing, 2022",
+       colors = rate_colors, lo = "0%", hi = "3.5%+", note = "Grey = missing"),
+  list(id = "chg", label = "Change 2022 to 2023 (height = density)", level = "county",
+       color = "c_chg", height = "h_dens", legend = "Change in the rate (percentage points)",
+       colors = chg_colors, lo = paste0("-", lim), hi = paste0("+", lim),
+       note = "Red = more households lacking plumbing in 2023. Grey = missing"),
+  list(id = "pop", label = "Population", level = "county",
+       color = "c_pop", height = "h_pop", legend = "Population",
+       colors = pop_colors, lo = "65,000", hi = "5 million+", note = "")
+)
+if (have_census) {
+  layers <- c(layers, list(
+    list(id = "inc", label = "County median income (height = plumbing rate)", level = "county",
+         color = "c_inc", height = "h_rate", legend = "Median household income",
+         colors = inc_colors, lo = "$40,000", hi = "$150,000+", note = "Grey = missing"),
+    list(id = "pov", label = "County poverty rate (height = plumbing rate)", level = "county",
+         color = "c_pov", height = "h_rate", legend = "Poverty rate",
+         colors = pov_colors, lo = "0%", hi = "30%+", note = "Grey = missing"),
+    list(id = "sinc", label = "State median income", level = "state",
+         color = "c_sinc", height = "h_sinc", legend = "State median household income",
+         colors = sinc_colors, lo = "$50,000", hi = "$100,000+", note = "")
+  ))
+}
+
+# ---- Fill the HTML template and print it ------------------------------------
+tpl <- r"--(<div id="wmap-wrap" style="position:relative;width:100%;height:700px;border:1px solid #ccc;border-radius:6px;overflow:hidden;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;">
+  <div id="wmap" style="position:absolute;top:0;left:0;right:0;bottom:0;"></div>
+  <div id="wmap-panel" style="position:absolute;top:10px;left:10px;z-index:2;width:270px;background:rgba(255,255,255,0.95);padding:10px 12px;border-radius:6px;box-shadow:0 1px 5px rgba(0,0,0,0.35);font-size:13px;line-height:1.35;color:#222;">
+    <div style="font-weight:600;margin-bottom:4px;">Layer</div>
+    <select id="wmap-var" style="width:100%;margin-bottom:8px;font-size:13px;"></select>
+    <label style="display:block;"><input type="checkbox" id="wmap-tribal"> Tribal lands (overlay)</label>
+    <label style="display:block;"><input type="checkbox" id="wmap-borders" checked> State borders</label>
+    <div style="margin-top:8px;">Height <input type="range" id="wmap-k" min="0.2" max="3" step="0.1" value="1" style="width:150px;vertical-align:middle;"></div>
+    <div style="font-size:11px;color:#555;margin-top:6px;">Drag to pan. Right-click and drag (or Ctrl + drag) to tilt and rotate. Scroll to zoom. Hover for details.</div>
+  </div>
+  <div id="wmap-legend" style="position:absolute;bottom:26px;left:10px;z-index:2;background:rgba(255,255,255,0.95);padding:8px 10px;border-radius:6px;box-shadow:0 1px 5px rgba(0,0,0,0.35);font-size:12px;color:#222;max-width:300px;"></div>
+</div>
+<script>
+(function () {
+  var VARS = __VARS__;
+  var DATA = { counties: __COUNTIES__, states: __STATES__, tribal: __TRIBAL__, borders: __BORDERS__ };
+  var STYLE = "__STYLE__";
+  var ML_CSS = "__MLCSS__";
+  var ML_JS = "__MLJS__";
+
+  function loadCss(href) {
+    var l = document.createElement("link");
+    l.rel = "stylesheet"; l.href = href;
+    document.head.appendChild(l);
+  }
+  function loadJs(src, cb) {
+    var s = document.createElement("script");
+    s.src = src; s.onload = cb;
+    s.onerror = function () {
+      document.getElementById("wmap").innerHTML =
+        "<p style='padding:20px'>The map could not be loaded. Check your internet connection.</p>";
+    };
+    document.head.appendChild(s);
+  }
+
+  function init() {
+    var sel = document.getElementById("wmap-var");
+    VARS.forEach(function (v, i) {
+      var o = document.createElement("option");
+      o.value = i; o.textContent = v.label;
+      sel.appendChild(o);
+    });
+
+    var map = new maplibregl.Map({
+      container: "wmap", style: STYLE,
+      center: [-98, 37.5], zoom: 3.5, pitch: 50, bearing: 0
+    });
+    window.wmap = map;
+    map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), "top-right");
+
+    map.on("load", function () {
+      map.addSource("counties", { type: "geojson", data: DATA.counties });
+      map.addLayer({
+        id: "counties-3d", type: "fill-extrusion", source: "counties",
+        paint: { "fill-extrusion-color": "#cccccc", "fill-extrusion-height": 0, "fill-extrusion-opacity": 0.9 }
+      });
+
+      if (DATA.states) {
+        map.addSource("states", { type: "geojson", data: DATA.states });
+        map.addLayer({
+          id: "states-3d", type: "fill-extrusion", source: "states",
+          layout: { visibility: "none" },
+          paint: { "fill-extrusion-color": "#cccccc", "fill-extrusion-height": 0, "fill-extrusion-opacity": 0.9 }
+        });
+      }
+
+      map.addSource("tribal", { type: "geojson", data: DATA.tribal });
+      map.addLayer({
+        id: "tribal", type: "fill", source: "tribal", layout: { visibility: "none" },
+        paint: { "fill-color": "#1b9e77", "fill-opacity": 0.45 }
+      });
+      map.addLayer({
+        id: "tribal-line", type: "line", source: "tribal", layout: { visibility: "none" },
+        paint: { "line-color": "#0b6b50", "line-width": 1 }
+      });
+
+      map.addSource("borders", { type: "geojson", data: DATA.borders });
+      map.addLayer({
+        id: "borders", type: "line", source: "borders",
+        paint: { "line-color": "#444444", "line-width": 0.8 }
+      });
+
+      var popup = new maplibregl.Popup({ closeButton: false, closeOnClick: false, maxWidth: "290px" });
+      function hover(layer) {
+        map.on("mousemove", layer, function (e) {
+          if (!e.features || !e.features.length) return;
+          map.getCanvas().style.cursor = "pointer";
+          popup.setLngLat(e.lngLat).setHTML(e.features[0].properties.tip).addTo(map);
+        });
+        map.on("mouseleave", layer, function () {
+          map.getCanvas().style.cursor = "";
+          popup.remove();
+        });
+      }
+      hover("counties-3d");
+      if (DATA.states) hover("states-3d");
+
+      function apply() {
+        var v = VARS[sel.selectedIndex];
+        var k = parseFloat(document.getElementById("wmap-k").value);
+        var isState = v.level === "state";
+        map.setLayoutProperty("counties-3d", "visibility", isState ? "none" : "visible");
+        if (DATA.states) map.setLayoutProperty("states-3d", "visibility", isState ? "visible" : "none");
+        var lyr = isState ? "states-3d" : "counties-3d";
+        map.setPaintProperty(lyr, "fill-extrusion-color", ["get", v.color]);
+        map.setPaintProperty(lyr, "fill-extrusion-height", ["*", k, ["get", v.height]]);
+
+        var html = "<div style='font-weight:600;margin-bottom:5px;'>" + v.legend + "</div>" +
+          "<div style='height:10px;width:230px;border:1px solid #999;background:linear-gradient(to right," + v.colors.join(",") + ");'></div>" +
+          "<div style='display:flex;justify-content:space-between;width:230px;font-size:11px;'><span>" + v.lo + "</span><span>" + v.hi + "</span></div>";
+        if (v.note) html += "<div style='font-size:11px;color:#555;margin-top:4px;'>" + v.note + "</div>";
+        document.getElementById("wmap-legend").innerHTML = html;
+      }
+
+      sel.addEventListener("change", apply);
+      document.getElementById("wmap-k").addEventListener("input", apply);
+      document.getElementById("wmap-tribal").addEventListener("change", function () {
+        var vis = this.checked ? "visible" : "none";
+        map.setLayoutProperty("tribal", "visibility", vis);
+        map.setLayoutProperty("tribal-line", "visibility", vis);
+      });
+      document.getElementById("wmap-borders").addEventListener("change", function () {
+        map.setLayoutProperty("borders", "visibility", this.checked ? "visible" : "none");
+      });
+      apply();
+      window.wmapReady = true;
+    });
+  }
+
+  loadCss(ML_CSS);
+  loadJs(ML_JS, init);
+})();
+</script>
+)--"
+
+fill <- function(txt, key, val) {
+  p <- regexpr(key, txt, fixed = TRUE)
+  paste0(substr(txt, 1, p - 1), val, substr(txt, p + nchar(key), nchar(txt)))
+}
+
+html <- tpl
+html <- fill(html, "__STYLE__", "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json")
+html <- fill(html, "__MLCSS__", "https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css")
+html <- fill(html, "__MLJS__",  "https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js")
+html <- fill(html, "__VARS__", jsonlite::toJSON(layers, auto_unbox = TRUE))
+html <- fill(html, "__STATES__", states_json)
+html <- fill(html, "__TRIBAL__", geojsonsf::sf_geojson(tribal, digits = 4))
+html <- fill(html, "__BORDERS__", geojsonsf::sf_geojson(borders, digits = 4))
+html <- fill(html, "__COUNTIES__", geojsonsf::sf_geojson(cty, digits = 4))
+
+cat("```{=html}\n", html, "\n```\n", sep = "")
+```
+
+*Figure: interactive 3D map of the lower 48 states and DC (2023). Choose a layer in the menu; tribal lands and state borders can be turned on and off.*
+
+```{r}
+#| label: no-3d
+#| eval: !expr "!run_3d"
+#| echo: false
+
+cat("The 3D map is turned off. Set run_3d <- TRUE in the setup chunk and render again.")
+```
+
+## Income and poverty {#sec-relationships}
+
+We use Spearman correlations because the rates are small and heavily right-skewed, and we plot the rate on a square-root scale.
+
+```{r}
+#| label: fig-relationships
+#| eval: !expr have_census
+#| fig-cap: "Plumbing rate against median household income, poverty rate and population density, 2023. Each point is a county."
+#| fig-width: 12
+#| fig-height: 5
+
+wc <- water_census |>
+  st_drop_geometry() |>
+  mutate(region = case_when(
+    state == "District of Columbia" ~ "South",
+    TRUE ~ as.character(state.region[match(state, state.name)])
+  )) |>
+  filter(state != "Puerto Rico")
+
+long <- wc |>
+  filter(year == 2023) |>
+  transmute(
+    name, region, rate = percent_lacking_plumbing,
+    `Median household income ($)`              = median_income,
+    `Poverty rate (%)`                         = poverty_rate,
+    `Population density (log10 people per km2)` = log10(density_km2)
+  ) |>
+  pivot_longer(-c(name, region, rate), names_to = "variable", values_to = "value") |>
+  drop_na(rate, value)
+
+cors <- long |>
+  group_by(variable) |>
+  summarise(rho = cor(rate, value, method = "spearman"), n = n(), .groups = "drop") |>
+  mutate(label = sprintf("Spearman rho = %.2f (n = %d)", rho, n))
+
+rho["income"]  <- cors$rho[cors$variable == "Median household income ($)"]
+rho["poverty"] <- cors$rho[cors$variable == "Poverty rate (%)"]
+rho["density"] <- cors$rho[cors$variable == "Population density (log10 people per km2)"]
+
+p_rel <- ggplot(long, aes(value, rate, color = region)) +
+  geom_point(alpha = 0.6, size = 1.6) +
+  geom_text(data = cors, aes(x = -Inf, y = Inf, label = label),
+            inherit.aes = FALSE, hjust = -0.05, vjust = 1.5, size = 3.3) +
+  facet_wrap(~variable, scales = "free_x") +
+  scale_y_sqrt(labels = \(x) paste0(x, "%")) +
+  scale_color_brewer(palette = "Set2", name = "Region") +
+  labs(x = NULL, y = "Households lacking plumbing (square-root scale)",
+       caption = "Source: ACS 1-year estimates via TidyTuesday and tidycensus.") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+
+ggsave("figures/relationships-2023.png", p_rel, width = 12, height = 5, dpi = 300, bg = "white")
+p_rel
+```
+
+The Spearman correlation between the plumbing rate and the poverty rate is `r fmt(rho["poverty"])`, with median household income it is `r fmt(rho["income"])`, and with population density it is `r fmt(rho["density"])` (@fig-relationships). A correlation near zero means the variables are not related in a consistent way, and a correlation is not a cause. These are county-level patterns, so they do not describe individual households (the ecological fallacy).
+
+### Income by state
+
+The same comparison at the state level (@fig-state-income): each point is a state, with its median household income on the horizontal axis and the population-weighted average plumbing rate of its counties in the data on the vertical axis. The state rate is only an approximation, because the data covers larger counties only.
+
+```{r}
+#| label: fig-state-income
+#| eval: !expr have_census
+#| fig-cap: "Median household income by state (2023) against the population-weighted average plumbing rate of the counties in the data. Point size shows how many counties of the state are in the data."
+
+state_rate <- d23 |>
+  filter(state != "Puerto Rico") |>
+  group_by(state) |>
+  summarise(
+    rate_weighted = weighted.mean(percent_lacking_plumbing, total_pop, na.rm = TRUE),
+    counties = n(), .groups = "drop"
+  )
+
+state_df <- inner_join(state_rate, state_income, by = "state")
+
+ggplot(state_df, aes(median_income, rate_weighted, label = state)) +
+  geom_point(aes(size = counties), alpha = 0.6, color = "#b73779") +
+  geom_text(check_overlap = TRUE, vjust = -0.9, size = 3) +
+  scale_x_continuous(labels = scales::dollar) +
+  scale_y_continuous(labels = \(x) paste0(x, "%")) +
+  scale_size_continuous(name = "Counties\nin the data") +
+  labs(x = "Median household income (state)",
+       y = "Plumbing rate (population-weighted average)",
+       caption = "Only counties in the dataset are included, so state values are approximate.") +
+  theme_minimal(base_size = 12)
+```
+
+### Maps of median household income
+
+The same income data, shown as maps: by county (@fig-income-county) and by state (@fig-income-state). Compare them with the plumbing-rate map in @fig-rate to see whether the places with a high plumbing rate are also places with a low income.
+
+```{r}
+#| label: fig-income-county
+#| eval: !expr have_census
+#| fig-cap: "Median household income by county, 2023 (lower 48 states and DC). Grey = missing; blank = county not in the dataset."
+
+wc23_map <- water_census |>
+  filter(year == 2023, !state %in% c("Alaska", "Hawaii", "Puerto Rico"))
+
+p_income_county <- ggplot(wc23_map) +
+  geom_sf(aes(fill = median_income), color = "white", linewidth = 0.05) +
+  scale_fill_viridis_c(
+    option = "mako", direction = -1, labels = scales::dollar,
+    na.value = "grey70", name = "Median household\nincome"
+  ) +
+  labs(caption = "Source: ACS 1-year estimates via tidycensus.") +
+  theme_void(base_size = 12) +
+  theme(legend.position = "right")
+
+ggsave("figures/map-income-county.png", p_income_county, width = 8, height = 5.5, dpi = 300, bg = "white")
+p_income_county
+```
+
+```{r}
+#| label: fig-income-state
+#| eval: !expr have_census
+#| fig-cap: "Median household income by state, 2023 (lower 48 states and DC)."
+
+library(tigris)
+options(tigris_use_cache = TRUE)
+
+state_shapes <- states(cb = TRUE, year = 2022, progress_bar = FALSE) |>
+  st_transform(5070) |>
+  inner_join(state_income, by = c("NAME" = "state")) |>
+  filter(!NAME %in% c("Alaska", "Hawaii", "Puerto Rico"))
+
+p_income_state <- ggplot(state_shapes) +
+  geom_sf(aes(fill = median_income), color = "white", linewidth = 0.3) +
+  scale_fill_viridis_c(
+    option = "mako", direction = -1, labels = scales::dollar,
+    name = "Median household\nincome"
+  ) +
+  labs(caption = "Source: ACS 1-year estimates via tidycensus.") +
+  theme_void(base_size = 12) +
+  theme(legend.position = "right")
+
+ggsave("figures/map-income-state.png", p_income_state, width = 8, height = 5.5, dpi = 300, bg = "white")
+p_income_state
+```
+
+### Counties with the highest rates
+
+```{r}
+#| label: tbl-top10
+#| eval: !expr have_census
+#| tbl-cap: "The ten counties with the highest percent of households lacking plumbing, by year, with income and poverty."
+
+top10 <- wc |>
+  group_by(year) |>
+  slice_max(percent_lacking_plumbing, n = 10, with_ties = FALSE) |>
+  ungroup() |>
+  transmute(year, county = name,
+            percent_lacking_plumbing = round(percent_lacking_plumbing, 2),
+            households_lacking = plumbing,
+            population = total_pop,
+            density_per_km2 = round(density_km2, 1),
+            median_income, poverty_rate = round(poverty_rate, 1))
+
+write_csv(top10, "data/derived/top10_counties.csv")
+knitr::kable(top10)
+```
+
+## What the data show
+
+*Write your own conclusions here after you read the figures and tables above.* A few questions to answer:
+
+- Where are the highest rates, and do they cluster in one region? (Hover over the dark counties in the 3D map to read their names, then check what these places have in common.)
+- Are the highest-rate counties sparsely or densely populated? Does the 3D map support the correlation with density?
+- Do the same counties have both a high rate and a large number of affected households (@fig-top)?
+- Did anything change between 2022 and 2023, or are the differences small enough to be sampling noise (@fig-dumbbell)?
+- What do the correlations with income and poverty say, and what do they not say?
+
+## Limitations
+
+- The dataset has only two years, so we can describe change but not a long-term trend.
+- It appears to cover only larger counties, so small rural counties are missing.
+- Alaska, Hawaii and Puerto Rico are not shown on the maps.
+- The data is at the county level, so it says nothing about individual households.
+- The survey is a sample, so the rates in small counties carry sampling error.
+
+## Reproducing this document
+
+1. Install the packages: `install.packages(c("tidyverse", "sf", "tidycensus", "tigris", "geojsonsf", "jsonlite", "scales", "gridExtra"))`. Use `ggplot2` 3.5 or newer.
+2. Get a free Census API key at <https://api.census.gov/data/key_signup.html> and run `census_api_key("YOUR_KEY", install = TRUE)`. Restart R.
+3. The 3D map is built while the document renders (`run_3d <- TRUE` in the setup chunk) and needs an internet connection to load the map library and the background map. If it gives you trouble, set it to `FALSE` to skip it.
+
+## Sources {.unnumbered}
+
+U.S. Census Bureau. American Community Survey (ACS). Accessed through the TidyTuesday dataset for 2025-01-28. <https://rfordatascience.github.io/tidytuesday/data/2025/2025-01-28/readme.html>
+
+Walker, K. `tidycensus`: Load US Census Boundary and Attribute Data. <https://walker-data.com/tidycensus/>
+
+MapLibre GL JS (v4.7.1), the open-source web-map library used for the 3D map. <https://maplibre.org/>
+
+CARTO. Positron basemap. <https://carto.com/basemaps/>
+
+Walker, K. `tigris`: Load Census TIGER/Line Shapefiles (state borders and tribal lands). <https://github.com/walkerke/tigris>
