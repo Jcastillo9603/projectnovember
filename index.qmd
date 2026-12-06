@@ -1,7 +1,7 @@
 ---
 title: "An exploration of Water Insecurity in the United States"
 subtitle: ""
-authors: "Jonathan Le Roux, Jesus Castillo-Gomez, Deepak"
+authors: "Jonathan Le Roux, Jesus Castillo-Gomez, Deepak Ramesh"
 format: html
 editor: visual
 execute:
@@ -19,6 +19,7 @@ For this project, we utilize the Water Insecurity dataset published by TidyTuesd
 ## Question 1: Where are households lacking complete indoor plumbing concentrated, and did this change between 2022 and 2023?
 
 ### Introduction
+
 The first research question aims to investigate the geographic distribution of water insecurity across the United States and how this distribution changed between 2022 and 2023. Specifically, we are interested in identifying counties with a disproportionately high percentage of households lacking complete indoor plumbing, as well as regions where plumbing accessibility has improved or deteriorated. To explore these geographic and temporal patterns, we utilize an animated choropleth map alongside static visualizations that provide a more detailed comparison of county-level changes between the two years.
 
 ### Approach
@@ -118,7 +119,6 @@ image_write(animation, path = "figures/water_insecurity.gif")
 knitr::include_graphics("figures/water_insecurity.gif")
 ```
 
-
 ```{r Plot2}
 change <- water %>%
   select(geoid, year, rate = percent_lacking_plumbing) %>%
@@ -200,4 +200,285 @@ The two bar charts illustrate the importance of distinguishing between the perce
 
 The dumbbell plot allows us to further investigate the counties that experienced the largest changes between 2022 and 2023. Salem County, New Jersey, and Orange County, Texas, experienced the largest reported increases of approximately 0.65 percentage points, while McKinley County experienced a decrease despite continuing to report a relatively high rate of water insecurity. However, there are several limitations to consider when interpreting these results. A large proportion of counties lack available comparison data, particularly across the central United States. Additionally, the estimates obtained from the American Community Survey are subject to sampling error. Without considering the associated margins of error, it is difficult to determine whether these changes reflect actual changes in plumbing accessibility or sampling variability. Nevertheless, the geographic disparities observed throughout this analysis, along with the differences between relative and absolute measures of water insecurity, motivate our second research question, in which we investigate the relationship between population density and water insecurity.
 
+### **Question 2:Do high plumbing rates occur in dense or sparse counties?**
 
+### Introduction
+
+The second research question looks at whether households lacking complete indoor plumbing are found mostly in crowded counties or in sparsely populated ones.Question 1 showed that the highest rates cluster in a few places,mainly in Arizona and New Mexico, and that the counties with the highest rates are not the ones with the most affected households.A flat map shows the rate but it does not show how many people live in each county.To answer this question we add population density to the picture.We use a 3D map in which the color of each county shows the plumbing rate and the height shows population density, and we support it with a scatterplot and a comparison of counties grouped by density.
+
+### Approach
+
+We read the 2023 plumbing data and download the county boundaries for the lower 48 states and DC with the tigris package, which also gives each county's land area (ALAND).Population density is the total population of a county divided by its land area in square kilometers.We use land area instead of the full area of each county shape because lakes and reservoirs inside county borders do not hold people and it is the same measure the Census Bureau uses for density.We focus on 2023 the most recent year and on the contiguous United States, so that the 3D map stays readable.Counties with a missing plumbing rates are left out of the correlation and the grouped comparison but stay grey on the map.
+
+For the 3D map we use the rayshader package,which turns ggplot2 maps into 3D scenes. We draw two maps of the same counties with the same extent: one colored by the plumbing rate and one colored by population density. rayshader uses the first map for the color of the surface and the second map for its height. The color uses a square-root magma scale, the same style as the maps in Question 1,so that moderate rates are not all shown in the same color as zero. Density is extremely uneven (from about 2 people per km² in the sparsest counties to more than 10,000 in Manhattan), so we use a log scale for the height. Without it, a handful of big-city counties would tower over the map and every other county would look flat. The 3D scene is rendered off-screen and saved as a still image for the write-up. We also save an interactive version of the same 3D map, in which readers can rotate, tilt and zoom the view themselves. To keep that file a reasonable size, the interactive version is built at a lower resolution than the still image.
+
+Because a 3D view can make exact comparison hard, we also use two flat charts. A scatterplot shows every county's plumbing rate against its density on a log scale for density and a square root scale for the rate, with Spearman's rank correlation in the subtitle. We use Spearman because both variables are heavily skewed. Each point is a county, colored by Census region so that readers can see whether the pattern differs across the country and the size of each point shows the number of households lacking plumbing. We make the scatterplot interactive with plotly, so readers can hover over any point to see the county's name,rate,density and number of affected households, and click a region in the legend to hide or show it. The dashed lines mark where counties are split into four equal groups by density and compare the average rate in each group with each group's share of all households lacking plumbing, which connects back to the difference between rates and counts found in Question 1.
+
+### Analysis
+
+```{r Question2 Pipeline}
+
+options(rgl.useNULL = TRUE)   # build the 3D scene off-screen, no pop-up window
+library(tidyverse)
+library(sf)
+library(scales)
+library(tigris)
+library(rayshader)
+options(tigris_use_cache = TRUE)
+
+# Plumbing data for 2023 (the 3D map and the analysis use the latest year)
+q2_water <- read_csv("data/water_insecurity_2023.csv",
+                     col_types = cols(geoid = col_character()))
+
+# All county boundaries and land area (ALAND) from the Census Bureau,
+# lower 48 states and DC only, in an equal-area projection
+not_lower48 <- c("02", "15", "60", "66", "69", "72", "78")
+q2_counties <- counties(year = 2023, cb = TRUE, class = "sf", progress_bar = FALSE) %>%
+  filter(!STATEFP %in% not_lower48) %>%
+  select(geoid = GEOID, ALAND, geometry) %>%
+  st_transform(5070)
+
+# Counties in the data, with population density (people per km² of land)
+q2_map <- q2_counties %>%
+  inner_join(q2_water %>% select(-geometry), by = "geoid") %>%
+  mutate(density_km2 = total_pop / (ALAND / 1e6))
+
+# Color limits for the plumbing rate
+q2_limits <- c(0, max(q2_map$percent_lacking_plumbing, na.rm = TRUE))
+q2_breaks <- seq(0, q2_limits[2], length.out = 5)
+
+q2 <- q2_map %>%
+  st_drop_geometry() %>%
+  filter(!is.na(percent_lacking_plumbing)) %>%
+  mutate(
+    label  = str_replace(name, " (County|Parish),", ","),
+    state  = str_trim(str_extract(name, "[^,]+$")),
+    region = case_when(
+      state == "District of Columbia" ~ "South",
+      TRUE ~ as.character(state.region[match(state, state.name)])
+    ),
+    region = recode(region, "North Central" = "Midwest"),
+    region = factor(region, levels = c("Northeast", "Midwest", "South", "West"))
+  )
+
+# Spearman rank correlation between the rate and density
+q2_cor <- cor.test(q2$percent_lacking_plumbing, q2$density_km2,
+                   method = "spearman", exact = FALSE)
+q2_rho <- unname(q2_cor$estimate)
+
+# Four equal-sized density groups
+dens_breaks <- quantile(q2$density_km2, probs = seq(0, 1, 0.25))
+group_labels <- paste0(
+  c("Sparsest 25%", "Second 25%", "Third 25%", "Densest 25%"), "\n(",
+  comma(dens_breaks[1:4], accuracy = 1), " to ",
+  comma(dens_breaks[2:5], accuracy = 1), " people/km²)"
+)
+
+q2 <- q2 %>%
+  mutate(density_group = cut(density_km2, breaks = dens_breaks,
+                             labels = group_labels, include.lowest = TRUE))
+
+q2_groups <- q2 %>%
+  group_by(density_group) %>%
+  summarise(
+    counties    = n(),
+    mean_rate   = mean(percent_lacking_plumbing),
+    median_rate = median(percent_lacking_plumbing),
+    households  = sum(plumbing),
+    .groups = "drop"
+  ) %>%
+  mutate(share = 100 * households / sum(households))
+
+q2_top <- q2 %>% slice_max(percent_lacking_plumbing, n = 4)
+
+# Correlation within each region, and how many of the sparsest counties are in each
+q2_region <- q2 %>%
+  group_by(region) %>%
+  summarise(
+    counties = n(),
+    rho      = cor(percent_lacking_plumbing, density_km2, method = "spearman"),
+    sparsest = sum(density_group == group_labels[1]),
+    .groups = "drop"
+  )
+rho_of <- \(r) round(q2_region$rho[q2_region$region == r], 2)
+sparse_west <- q2_region$sparsest[q2_region$region == "West"]
+```
+
+```{r Plot3D}
+
+dir.create("figures", showWarnings = FALSE)
+
+# Both maps must have exactly the same extent so color and height line up
+box48 <- st_bbox(q2_counties)
+same_frame <- coord_sf(crs = st_crs(5070), datum = NA, expand = FALSE,
+                       xlim = box48[c("xmin", "xmax")],
+                       ylim = box48[c("ymin", "ymax")])
+
+# Map 1: color = plumbing rate (square-root color scale)
+gg_color <- ggplot() +
+  geom_sf(data = q2_counties, fill = "grey70", color = NA) +
+  geom_sf(data = q2_map, aes(fill = percent_lacking_plumbing), color = NA) +
+  scale_fill_viridis_c(option = "magma", direction = -1, limits = q2_limits,
+                       transform = "sqrt", na.value = "grey70") +
+  same_frame +
+  theme_void() +
+  theme(legend.position = "none",
+        plot.background = element_rect(fill = "white", color = NA))
+
+# Map 2: height = population density (log scale). Counties not in the data stay flat.
+gg_height <- ggplot() +
+  geom_sf(data = q2_counties, fill = NA, color = NA) +
+  geom_sf(data = q2_map, aes(fill = density_km2), color = NA) +
+  scale_fill_viridis_c(transform = "log10") +
+  same_frame +
+  theme_void() +
+  theme(legend.position = "none",
+        plot.background = element_rect(fill = "white", color = NA))
+
+snapshot_path    <- "figures/q2_3d_snapshot.png"
+interactive_path <- "figures/q2_3d_interactive.html"
+
+# Builds the 3D scene. size_in sets the resolution (width and height in inches).
+build_3d <- function(size_in, max_error) {
+  plot_gg(list(gg_color, gg_height),
+          width = size_in[1], height = size_in[2],
+          scale = 70 * size_in[1] / 6,             # keep the same height look at any size
+          triangulate = TRUE, max_error = max_error,   # simpler 3D mesh, renders much faster
+          multicore = FALSE, raytrace = TRUE, sunangle = 225,
+          windowsize = c(1400, 900),
+          zoom = 0.45, phi = 45, theta = 0, fov = 30)
+}
+
+if (!file.exists(snapshot_path)) {
+  build_3d(size_in = c(6, 3.8), max_error = 0.001)
+
+  render_snapshot(snapshot_path, software_render = TRUE,
+                  width = 1400, height = 900)
+  rgl::close3d()
+}
+
+if (!file.exists(interactive_path)) {
+  # Interactive version: a lighter scene, saved as its own web page
+  build_3d(size_in = c(3, 1.9), max_error = 0.005)
+
+  htmlwidgets::saveWidget(
+    rgl::rglwidget(width = 1000, height = 650),
+    file = normalizePath(interactive_path, mustWork = FALSE),
+    selfcontained = FALSE, libdir = "q2_3d_lib",
+    title = "Interactive 3D map: plumbing rate and population density, 2023"
+  )
+  rgl::close3d()
+}
+
+snap <- png::readPNG(snapshot_path)
+
+p_3d <- ggplot(q2, aes(x = 0.5, y = 0.5, fill = percent_lacking_plumbing)) +
+  annotation_raster(snap, xmin = 0, xmax = 1, ymin = 0, ymax = 1) +
+  geom_point(shape = 21, alpha = 0) +
+  scale_fill_viridis_c(option = "magma", direction = -1, limits = q2_limits,
+                       breaks = q2_breaks, transform = "sqrt",
+                       labels = label_number(accuracy = 0.1, suffix = "%"),
+                       name = "Lacking complete plumbing (color)") +
+  scale_x_continuous(limits = c(0, 1), expand = c(0, 0)) +
+  scale_y_continuous(limits = c(0, 1), expand = c(0, 0)) +
+  coord_fixed(ratio = dim(snap)[1] / dim(snap)[2]) +
+  labs(title = "Inadequate Indoor Plumbing and Population Density, 2023",
+       subtitle = "Color = percent of households lacking complete plumbing. Height = population density (log scale).",
+       caption = "Source: TidyTuesday, Water Insecurity (2025-01-28); land area from tigris. Grey: county not in the data.") +
+  theme_void() +
+  theme(plot.title = element_text(face = "bold", size = 16),
+        legend.position = "bottom",
+        legend.key.width = grid::unit(2, "cm"),
+        plot.margin = margin(12, 12, 12, 12))
+
+ggsave("figures/q2_3d_map.png", p_3d, width = 11, height = 7.8, dpi = 150, bg = "white")
+knitr::include_graphics("figures/q2_3d_map.png")
+```
+
+```{r}
+#| label: Plot3D-interactive
+#| out-width: "100%"
+
+knitr::include_url(interactive_path, height = "660px")
+```
+
+```{r Plot-scatter,fig.width= 10,fig.height= 6}
+
+region_colors <- c(Northeast = "#0072B2", Midwest = "#009E73",
+                   South = "#D55E00", West = "#E69F00")
+
+q2 <- q2 %>%
+  mutate(hover = paste0(
+    "<b>", name, "</b>",
+    "<br>Lacking plumbing: ", round(percent_lacking_plumbing, 2), "%",
+    "<br>Households lacking plumbing: ", comma(plumbing),
+    "<br>Density: ", comma(density_km2, accuracy = 0.1), " people/km²",
+    "<br>Region: ", region
+  ))
+
+p_scatter <- ggplot(q2, aes(density_km2, percent_lacking_plumbing)) +
+  geom_vline(xintercept = dens_breaks[2:4], linetype = "dashed",
+             color = "grey70", linewidth = 0.4) +
+  geom_point(aes(size = plumbing, fill = region, text = hover), shape = 21,
+             color = "white", alpha = 0.75, stroke = 0.2) +
+  geom_smooth(method = "loess", formula = y ~ x, se = FALSE,
+              color = "black", linewidth = 0.7) +
+  scale_x_log10(labels = label_comma()) +
+  scale_y_sqrt(labels = \(x) paste0(x, "%")) +
+  scale_size_area(max_size = 9, guide = "none") +
+  scale_fill_manual(values = region_colors, name = "Region") +
+  labs(title = paste0("<b>Plumbing Rate and Population Density by County, 2023</b><br>",
+                      "<sup>Spearman's rho = ", round(q2_rho, 2), " (n = ", nrow(q2),
+                      " counties). Point size = households lacking plumbing. ",
+                      "Black line = LOESS trend.</sup>"),
+       x = "Population density (people per km², log scale)",
+       y = "Households lacking plumbing (square-root scale)") +
+  theme_minimal(base_size = 11)
+
+plotly::ggplotly(p_scatter, tooltip = "text") %>%
+  plotly::layout(margin = list(t = 80),
+                 legend = list(title = list(text = "<b>Region</b>")))
+```
+
+```{r Plot-groups,fig.width= 11, fig.height= 4.5}
+
+q2_groups_long <- q2_groups %>%
+  transmute(
+    density_group,
+    `Average rate in the group` = mean_rate,
+    `Share of all households lacking plumbing` = share,
+    label_rate  = paste0(round(mean_rate, 2), "% (median ", round(median_rate, 2), "%)"),
+    label_share = paste0(round(share, 1), "%")
+  ) %>%
+  pivot_longer(c(`Average rate in the group`, `Share of all households lacking plumbing`),
+               names_to = "measure", values_to = "value") %>%
+  mutate(label = if_else(measure == "Average rate in the group", label_rate, label_share),
+         density_group = fct_rev(density_group))
+
+ggplot(q2_groups_long, aes(value, density_group, fill = measure)) +
+  geom_col(width = 0.7, show.legend = FALSE) +
+  geom_text(aes(label = label), hjust = -0.05, size = 3.2) +
+  facet_wrap(~measure, scales = "free_x") +
+  scale_fill_manual(values = c("#b73779", "#3b0f70")) +
+  scale_x_continuous(labels = \(x) paste0(x, "%"),
+                     expand = expansion(mult = c(0, 0.45))) +
+  labs(title = "Sparse Counties Have Higher Rates, Dense Counties Have More Affected Households",
+       x = NULL, y = NULL,
+       caption = "Counties split into four groups of equal size by population density, 2023.") +
+  theme_minimal(base_size = 11) +
+  theme(plot.title = element_text(face = "bold"),
+        strip.text = element_text(face = "bold"),
+        panel.grid.major.y = element_blank())
+```
+
+### Discussion
+
+In the 3D map, the counties with the highest plumbing rates are mostly flat, which means not many people live there. The top four counties by rate are all very sparse: Apache, Arizona (2.2 people per km²), McKinley, New Mexico (4.9), Navajo, Arizona (4.2) and Coconino, Arizona (3.0). All four are on or near the Navajo Nation and other tribal lands. Homes there are spread far apart, so connecting every home to water and sewer lines is hard and costs a lot. On the other side, the tallest columns, like the counties around New York, Chicago and Los Angeles, are light in color, so only a very small share of households there lack plumbing.
+
+The scatterplot shows the same pattern, but it is weak. The Spearman correlation between density and the plumbing rate is -0.12. So denser counties have slightly lower rates, but density by itself does not explain much. Most counties are close to zero no matter how dense they are, and the relationship mostly comes from a few very sparse counties with really high rates. You can hover over the points on the far left to see the Navajo Nation counties. The LOESS line is highest on the sparse side and then becomes almost flat.
+
+When we color the points by region, the pattern is not the same in every part of the country. The West has a lot of the sparsest counties (76 out of the 209 in the sparsest group), and it also has the strongest relationship (rho = -0.25). In the Midwest there is almost no relationship (rho = -0.02). The South (-0.11) and the Northeast (-0.23) are in between. Some sparse counties outside the West, like in northern New York, Maine and Michigan, also have higher rates than usual, but none of them come close to the Navajo Nation counties.
+
+The bar chart shows the same idea as the bar charts in Question 1, but this time with density. The sparsest 25% of counties have the highest average rate, 0.16%, compared to 0.06% for the densest 25%. But their median is only 0.08%, which is close to the other groups, so a few extreme counties are pulling the average up. The densest 25% of counties have 47.9% of all households lacking plumbing, because even a very small rate adds up to a lot of households in a big city. So in sparse counties the problem is high rates, and in dense counties the problem is large numbers.
+
+There are some limitations. The dataset only has larger counties, so many of the most rural counties, where the rates could be even higher, are not included. If they were included, the link with density might look stronger. Density is also measured for the whole county, so a big county like Coconino can have a city and very remote areas at the same time. Also, the 3D map is good for seeing the overall pattern but hard for exact comparisons, which is why we used the scatterplot and bar chart along with it. Since density does not explain everything, our third question looks at whether income and poverty are more related to the plumbing rate.
