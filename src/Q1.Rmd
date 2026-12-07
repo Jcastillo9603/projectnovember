@@ -148,10 +148,12 @@ p_change <- ggplot(water_change) +
     low = "#2166ac", mid = "white", high = "#b2182b", midpoint = 0,
     limits = c(-lim, lim), na.value = "grey85", name = "Change in\npercentage points"
   ) +
-  labs(subtitle = "Grey = unavailable comparison data",
+  labs(title = "Percentage change in Household lacking plumbing from 2022-2023",
+    subtitle = "Grey = unavailable comparison data",
        caption = "Source: U.S. Census Bureau ACS via TidyTuesday (2025-01-28).") +
   theme_void(base_size = 12) +
-  theme(legend.position = "right")
+  theme(legend.position = "right")+
+  theme(plot.title = element_text(face = "bold"))
 
 p_change
 ```
@@ -175,15 +177,17 @@ p1 <- ggplot(top_rate, aes(percent_lacking_plumbing, name)) +
   geom_col(fill = "#b73779") +
   geom_text(aes(label = label), hjust = -0.05, size = 3) +
   scale_x_continuous(labels = \(x) paste0(x, "%"), expand = expansion(mult = c(0, 0.35))) +
-  labs(title = "Highest rate", x = "Households lacking plumbing", y = NULL) +
-  theme_minimal(base_size = 11)
+  labs(title = "Counties with the highest rate of  households lacking plumbing", x = "Households lacking plumbing", y = NULL) +
+  theme_minimal(base_size = 11)+
+  theme(plot.title = element_text(face = "bold"))
 
 p2 <- ggplot(top_count, aes(plumbing, name)) +
   geom_col(fill = "#3b0f70") +
   geom_text(aes(label = label), hjust = -0.05, size = 3) +
   scale_x_continuous(labels = scales::comma, expand = expansion(mult = c(0, 0.25))) +
-  labs(title = "Most households affected", x = "Households lacking plumbing", y = NULL) +
-  theme_minimal(base_size = 11)
+  labs(title = "Counties with the most households lacking plumbing", x = "Households lacking plumbing", y = NULL) +
+  theme_minimal(base_size = 11)+
+  theme(plot.title = element_text(face = "bold"))
 
 p1
 p2
