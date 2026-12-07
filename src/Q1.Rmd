@@ -155,7 +155,8 @@ p_change <- ggplot(water_change) +
   theme(legend.position = "right")+
   theme(plot.title = element_text(face = "bold"))
 
-p_change
+ggsave('../figures/Q1_percentage_change.png', plot = p_change)
+
 ```
 
 ## Which counties stand out?
@@ -177,9 +178,10 @@ p1 <- ggplot(top_rate, aes(percent_lacking_plumbing, name)) +
   geom_col(fill = "#b73779") +
   geom_text(aes(label = label), hjust = -0.05, size = 3) +
   scale_x_continuous(labels = \(x) paste0(x, "%"), expand = expansion(mult = c(0, 0.35))) +
-  labs(title = "Counties with the highest rate of  households lacking plumbing", x = "Households lacking plumbing", y = NULL) +
+  labs(title = "Counties with the highest rate of households lacking plumbing", x = "Households lacking plumbing", y = NULL) +
   theme_minimal(base_size = 11)+
-  theme(plot.title = element_text(face = "bold"))
+  theme(plot.title = element_text(face = "bold"))+
+  theme(plot.title.position = "plot",plot.title = element_text(hjust = 0))
 
 p2 <- ggplot(top_count, aes(plumbing, name)) +
   geom_col(fill = "#3b0f70") +
@@ -189,8 +191,8 @@ p2 <- ggplot(top_count, aes(plumbing, name)) +
   theme_minimal(base_size = 11)+
   theme(plot.title = element_text(face = "bold"))
 
-p1
-p2
+ggsave('../figures/Q1_highest_rate.png', plot = p1)
+ggsave('../figures/Q1_most_households.png', plot = p2)
 
 ```
 
@@ -208,14 +210,19 @@ big <- change |>
   slice_max(abs(change_pp), n = 15, with_ties = FALSE) |>
   mutate(name = fct_reorder(name, change_pp))
 
-ggplot(big, aes(y = name)) +
+db_p <-ggplot(big, aes(y = name)) +
   geom_segment(aes(x = rate_2022, xend = rate_2023, yend = name), color = "grey60", linewidth = 1) +
   geom_point(aes(x = rate_2022), color = "#2166ac", size = 3) +
   geom_point(aes(x = rate_2023), color = "#b2182b", size = 3) +
   scale_x_continuous(labels = \(x) paste0(x, "%")) +
-  labs(x = "Households lacking plumbing", y = NULL,
+  labs(title = "Counties with the largest change in Percentage of households lacking plumbing",
+       x = "Households lacking plumbing", y = NULL,
        caption = "Small counties can change a lot from year to year because of sampling error.") +
-  theme_minimal(base_size = 11)
+  theme_minimal(base_size = 11)+
+  theme(plot.title = element_text(face = "bold"))+
+  theme(plot.title.position = "plot",plot.title = element_text(hjust = 0))
+
+ggsave('../figures/Q1_dumbell_plot.png', plot = db_p)
 ```
 
 Source: U.S. Census Bureau ACS via TidyTuesday (2025-01-28). The source does not cover every county. The reported plumbing measure and denominator should be verified against the source documentation before interpreting it as a household percentage.
